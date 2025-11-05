@@ -1,0 +1,610 @@
+# ClickBattle — Protótipo Web (Servidor + Cliente)
+
+Este repositório contém um protótipo mínimo **online** do jogo "Quem Clica Mais Rápido" usando React (web) + Socket.io (Node.js). Visual/estilo: minimalista preto/vermelho. Créditos iniciais: 20 (simulado).
+
+> Estrutura (monorepo simples)
+>
+> - server/
+>   - package.json
+>   - server.js
+>
+> - client/
+>   - package.json
+>   - vite.config.js
+>   - index.html
+>   - src/main.jsx
+>   - src/App.jsx
+>   - src/Game.jsx
+>   - src/styles.css
+>
+> README abaixo com instruções de execução.
+
+---
+
+## server/package.json
+
+```json
+{
+  "name": "clickbattle-server",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "socket.io": "^4.7.2"
+  }
+}
+```
+
+## server/server.js
+
+```js
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const cors = require('cors');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: '*',
+  }
+});
+
+// In-memory store (prototype)
+const users = {}; // socketId -> {nick, credits}
+const rooms = {}; // roomId -> {players: [socketId,...], state}
+
+function createRoomId() {
+  return Math.random().toString(36).slice(2, 8).toUpperCase();
+}
+
+app.get('/health', (req, res) => res.send({ ok: true }));
+
+// Simple API: get credit (for demo)
+app.get('/credits/:nick', (req, res) => {
+  const nick = req.params.nick;
+  // find user by nick
+  const entry = Object.values(users).find(u => u.nick === nick);
+  if (!entry) return res.status(404).send({ error: 'Usuário não conectado' });
+  return res.send({ credits: entry.credits });
+});
+
+io.on('connection', (socket) => {
+  console.log('socket connected', socket.id);
+
+  socket.on('register', ({ nick }) => {
+    users[socket.id] = { nick, credits: 20 }; // start with 20 credits
+    socket.emit('registered', { nick, credits: 20 });
+  });
+
+  socket.on('create_room', (cb) => {
+    const roomId = createRoomId();
+    rooms[roomId] = { players: [socket.id], state: 'waiting' };
+    socket.join(roomId);
+    cb({ roomId });
+    io.to(roomId).emit('room_update', rooms[roomId]);
+  });
+
+  socket.on('join_room', ({ roomId }, cb) => {
+    const room = rooms[roomId];
+    if (!room) return cb({ error: 'Sala não existe' });
+    if (room.players.length >= 2) return cb({ error: 'Sala cheia' });
+    room.players.push(socket.id);
+    socket.join(roomId);
+    room.state = 'ready';
+    // initialize game state
+    room.game = {
+      started: false,
+      clicks: {},
+      timerMs: 5000,
+    };
+    cb({ ok: true, roomId });
+
+    // notify players
+    room.players.forEach(sid => {
+      const u = users[sid];
+      if (u) io.to(sid).emit('room_update', {
+        roomId,
+        players: room.players.map(id => ({ id, nick: users[id].nick }))
+      });
+    });
+  });
+
+  socket.on('start_match', async ({ roomId }, cb) => {
+    const room = rooms[roomId];
+    if (!room) return cb({ error: 'Sala não existe' });
+    if (room.players.length !== 2) return cb({ error: 'Precisa de 2 jogadores' });
+
+    // check credits
+    const [p1, p2] = room.players;
+    if (users[p1].credits < 5 || users[p2].credits < 5) return cb({ error: 'Créditos insuficientes' });
+
+    // lock credits (simple prototype)
+    users[p1].credits -= 5;
+    users[p2].credits -= 5;
+
+    room.game = {
+      started: true,
+      clicks: { [p1]: 0, [p2]: 0 },
+      timerMs: 5000
+    };
+
+    // notify clients to prepare (countdown handled client-side or server-side)
+    io.to(roomId).emit('match_started', { timerMs: room.game.timerMs });
+
+    // set server timer to end match after timerMs
+    setTimeout(() => {
+      const clicks = room.game.clicks;
+      let winner = null;
+      const [a, b] = room.players;
+      const ca = clicks[a] || 0;
+      const cbClicks = clicks[b] || 0;
+      if (ca > cbClicks) winner = a;
+      else if (cbClicks > ca) winner = b;
+
+      if (winner) {
+        users[winner].credits += 10; // winner takes both stakes
+      } else {
+        // tie: refund stakes
+        users[a].credits += 5;
+        users[b].credits += 5;
+      }
+
+      io.to(roomId).emit('match_ended', {
+        winner: winner ? { id: winner, nick: users[winner].nick } : null,
+        scores: { [a]: ca, [b]: cbClicks },
+        credits: {
+          [a]: users[a].credits,
+          [b]: users[b].credits
+        }
+      });
+
+      // reset room state
+      room.state = 'waiting';
+      room.game = null;
+    }, room.game.timerMs + 50);
+
+    return cb({ ok: true });
+  });
+
+  socket.on('click', ({ roomId }) => {
+    const room = rooms[roomId];
+    if (!room || !room.game || !room.game.started) return;
+    if (!room.game.clicks[socket.id]) room.game.clicks[socket.id] = 0;
+    room.game.clicks[socket.id] += 1;
+
+    // broadcast updated score to players (optional, lightweight)
+    io.to(roomId).emit('score_update', {
+      id: socket.id,
+      count: room.game.clicks[socket.id]
+    });
+  });
+
+  socket.on('leave_room', ({ roomId }) => {
+    const room = rooms[roomId];
+    if (!room) return;
+    room.players = room.players.filter(id => id !== socket.id);
+    socket.leave(roomId);
+    io.to(roomId).emit('room_update', { players: room.players.map(id => ({ id, nick: users[id]?.nick })) });
+    if (room.players.length === 0) delete rooms[roomId];
+  });
+
+  socket.on('disconnect', () => {
+    console.log('disconnect', socket.id);
+    // remove from rooms
+    Object.keys(rooms).forEach(rid => {
+      const r = rooms[rid];
+      if (r.players.includes(socket.id)) {
+        r.players = r.players.filter(id => id !== socket.id);
+        io.to(rid).emit('room_update', { players: r.players.map(id => ({ id, nick: users[id]?.nick })) });
+      }
+      if (r.players.length === 0) delete rooms[rid];
+    });
+    delete users[socket.id];
+  });
+});
+
+const PORT = process.env.PORT || 4000;
+server.listen(PORT, () => console.log('Server running on', PORT));
+```
+
+---
+
+## client/package.json
+
+```json
+{
+  "name": "clickbattle-client",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "socket.io-client": "^4.7.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.0.0",
+    "vite": "^5.0.0"
+  }
+}
+```
+
+## client/vite.config.js
+
+```js
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()]
+})
+```
+
+## client/index.html
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClickBattle</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+## client/src/styles.css
+
+```css
+:root{
+  --bg: #0b0b0b;
+  --panel: #121212;
+  --accent: #e2342c;
+  --muted: #cfcfcf;
+}
+html,body,#root{height:100%;}
+body{
+  margin:0;
+  font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial;
+  background: var(--bg);
+  color: var(--muted);
+  display:flex;
+  align-items:center;
+  justify-content:center;
+}
+.container{
+  width:920px;
+  max-width:95%;
+  background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));
+  border-radius:12px;
+  padding:20px;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+}
+.header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.nick{font-weight:600}
+.button{background:var(--accent);color:white;padding:10px 16px;border-radius:8px;border:none;cursor:pointer}
+.small{font-size:14px;color:var(--muted)}
+.room{display:flex;gap:12px;align-items:center;margin:12px 0}
+.room-card{background:var(--panel);padding:12px;border-radius:10px;flex:1}
+.center{display:flex;align-items:center;justify-content:center}
+.game-area{display:flex;flex-direction:column;align-items:center;gap:12px}
+.click-button{width:240px;height:160px;border-radius:14px;border:none;font-size:28px;font-weight:700;cursor:pointer}
+.timer{font-size:48px;color:var(--accent)}
+.score{font-size:20px}
+
+.footer{margin-top:14px;font-size:13px;color:#8f8f8f}
+```
+
+## client/src/main.jsx
+
+```jsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import App from './App'
+import './styles.css'
+
+createRoot(document.getElementById('root')).render(<App />)
+```
+
+## client/src/App.jsx
+
+```jsx
+import React, { useState, useEffect } from 'react'
+import io from 'socket.io-client'
+import Game from './Game'
+
+const SERVER = import.meta.env.VITE_SERVER_URL || 'http://localhost:4000'
+const socket = io(SERVER)
+
+export default function App(){
+  const [nick, setNick] = useState('')
+  const [registered, setRegistered] = useState(false)
+  const [credits, setCredits] = useState(0)
+  const [roomId, setRoomId] = useState(null)
+  const [players, setPlayers] = useState([])
+
+  useEffect(()=>{
+    socket.on('registered', ({nick, credits})=>{
+      setNick(nick)
+      setCredits(credits)
+      setRegistered(true)
+    })
+    socket.on('room_update', (payload)=>{
+      if(payload.players) setPlayers(payload.players.map(p=>({nick:p.nick,id:p.id})))
+    })
+    socket.on('match_ended', ({winner, credits})=>{
+      // update local credits if this client is registered user
+      // find our socket id by matching stored nick -> but prototype stores credits server-side
+      setCredits(prev => {
+        // request fresh credits from server is simpler, but we keep prototype simple
+        return prev // server emits final credits in payload, but we need mapping; skip
+      })
+    })
+    return ()=>{
+      socket.off('registered')
+      socket.off('room_update')
+      socket.off('match_ended')
+    }
+  }, [])
+
+  function handleRegister(){
+    if(!nick) return alert('Digite um nickname');
+    socket.emit('register', { nick });
+  }
+
+  async function handleCreate(){
+    socket.emit('create_room', ({ roomId })=>{
+      setRoomId(roomId)
+    })
+  }
+
+  async function handleJoin(){
+    const rid = prompt('Digite o código da sala:');
+    if(!rid) return;
+    socket.emit('join_room', { roomId: rid }, (res)=>{
+      if(res?.error) return alert(res.error);
+      setRoomId(rid)
+    })
+  }
+
+  if(!registered) return (
+    <div className="container">
+      <div className="header">
+        <div className="nick">ClickBattle — Minimalista</div>
+      </div>
+      <div style={{display:'flex',gap:12}}>
+        <input placeholder="Seu nickname" value={nick} onChange={e=>setNick(e.target.value)} />
+        <button className="button" onClick={handleRegister}>Entrar</button>
+      </div>
+      <div className="footer">Créditos iniciais: 20 (simulado). Jogo online 1v1. Cada partida custa 5 créditos.</div>
+    </div>
+  )
+
+  if(roomId) return (
+    <div className="container">
+      <div className="header">
+        <div>
+          <div className="nick">{nick}</div>
+          <div className="small">Créditos: {credits}</div>
+        </div>
+        <div>
+          <div className="small">Sala: {roomId}</div>
+        </div>
+      </div>
+      <Game socket={socket} roomId={roomId} nick={nick} setCredits={setCredits} onLeave={()=>{socket.emit('leave_room',{roomId}); setRoomId(null)}} />
+    </div>
+  )
+
+  return (
+    <div className="container">
+      <div className="header">
+        <div>
+          <div className="nick">{nick}</div>
+          <div className="small">Créditos: {credits}</div>
+        </div>
+        <div>
+          <button className="button" onClick={handleCreate}>Criar sala</button>
+        </div>
+      </div>
+
+      <div className="room">
+        <div className="room-card">
+          <div className="small">Criar sala gera um código que seu adversário usa para entrar.</div>
+          <div style={{marginTop:12}}>
+            <button className="button" onClick={handleCreate}>Criar sala</button>
+            <button style={{marginLeft:8}} className="button" onClick={handleJoin}>Entrar em sala</button>
+          </div>
+        </div>
+        <div style={{width:220}} className="room-card">
+          <div className="small">Jogadores na sala:</div>
+          <div style={{marginTop:8}}>
+            {players.length===0 && <div className="small">Nenhum</div>}
+            {players.map(p=> <div key={p.id}>{p.nick}</div>)}
+          </div>
+        </div>
+      </div>
+
+      <div className="footer">Dica: compartilhe o código da sala com um amigo para jogar.</div>
+    </div>
+  )
+}
+```
+
+## client/src/Game.jsx
+
+```jsx
+import React, { useEffect, useState, useRef } from 'react'
+
+export default function Game({ socket, roomId, nick, setCredits, onLeave }){
+  const [players, setPlayers] = useState([])
+  const [phase, setPhase] = useState('idle') // idle | waiting | running | ended
+  const [timeLeft, setTimeLeft] = useState(0)
+  const [scores, setScores] = useState({})
+  const [result, setResult] = useState(null)
+  const localIdRef = useRef(null)
+
+  useEffect(()=>{
+    socket.on('room_update', ({ players: ps }) => {
+      if(ps) setPlayers(ps.map(p=>p.nick ? p : { nick: p.nick, id: p.id }));
+    })
+    socket.on('match_started', ({ timerMs })=>{
+      setScores({})
+      setPhase('running')
+      setTimeLeft(Math.ceil(timerMs/1000))
+      // countdown client-side
+      let t = timerMs/1000
+      const iv = setInterval(()=>{
+        t -= 1
+        setTimeLeft(prev => Math.max(0, prev-1))
+        if(t <= 0) clearInterval(iv)
+      }, 1000)
+    })
+    socket.on('score_update', ({ id, count })=>{
+      setScores(prev => ({...prev, [id]: count}))
+    })
+    socket.on('match_ended', ({ winner, scores: s, credits })=>{
+      setPhase('ended')
+      setResult({ winner, scores: s })
+      // update local credits if present
+      const myId = socket.id
+      if(credits && credits[myId] !== undefined) setCredits(credits[myId])
+    })
+
+    return ()=>{
+      socket.off('room_update')
+      socket.off('match_started')
+      socket.off('score_update')
+      socket.off('match_ended')
+    }
+  }, [])
+
+  function handleStart(){
+    setPhase('waiting')
+    socket.emit('start_match', { roomId }, (res)=>{
+      if(res?.error){ alert(res.error); setPhase('idle') }
+    })
+  }
+
+  function handleClick(){
+    if(phase !== 'running') return;
+    socket.emit('click', { roomId })
+  }
+
+  function getScoreForNick(nick){
+    const p = players.find(p=>p.nick===nick)
+    return p ? (scores[p.id] || 0) : 0
+  }
+
+  return (
+    <div className="game-area">
+      <div className="small">Jogadores:</div>
+      <div style={{display:'flex',gap:16}}>
+        {players.map(p=> (
+          <div key={p.id} style={{background:'#0f0f0f',padding:12,borderRadius:10,minWidth:160,textAlign:'center'}}>
+            <div style={{fontWeight:700}}>{p.nick}</div>
+            <div className="score">Cliques: {scores[p.id] || 0}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{height:16}} />
+
+      {phase === 'idle' && (
+        <div className="center">
+          <button className="button" onClick={handleStart}>Iniciar partida (5 créditos cada)</button>
+          <button style={{marginLeft:10}} className="button" onClick={onLeave}>Sair</button>
+        </div>
+      )}
+
+      {phase === 'running' && (
+        <div className="center" style={{flexDirection:'column'}}>
+          <div className="timer">{timeLeft}s</div>
+          <button className="click-button" onMouseDown={handleClick} onTouchStart={handleClick}>CLIQUE</button>
+        </div>
+      )}
+
+      {phase === 'ended' && result && (
+        <div className="center" style={{flexDirection:'column'}}>
+          <div style={{fontSize:20}}>
+            {result.winner ? `${result.winner.nick} venceu!` : 'Empate'}
+          </div>
+          <div style={{marginTop:8}}>Placar:</div>
+          <div style={{display:'flex',gap:12,marginTop:8}}>
+            {Object.entries(result.scores).map(([id,count]) => (
+              <div key={id} style={{background:'#0f0f0f',padding:8,borderRadius:8}}>
+                <div style={{fontSize:14}}>{players.find(p=>p.id===id)?.nick || 'Jogador'}</div>
+                <div style={{fontWeight:700}}>{count}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{marginTop:12}}>
+            <button className="button" onClick={()=>{setPhase('idle'); setResult(null)}}>Próxima</button>
+            <button style={{marginLeft:8}} className="button" onClick={onLeave}>Sair</button>
+          </div>
+        </div>
+      )}
+
+      <div className="footer">Design minimalista — fundo escuro com acento vermelho.</div>
+    </div>
+  )
+}
+```
+
+---
+
+## README - Como rodar localmente (passo a passo)
+
+1. Clone o projeto em uma pasta local.
+2. Abra dois terminais — um para o server e outro para o client.
+
+Servidor:
+
+```bash
+cd server
+npm install
+npm start
+```
+
+Cliente:
+
+```bash
+cd client
+npm install
+npm run dev
+```
+
+Acesse `http://localhost:5173` (Vite) e abra um segundo navegador/aba para testar com dois jogadores. O servidor padrão roda em `http://localhost:4000`.
+
+---
+
+### Observações importantes (protótipo)
+- Este projeto **usa armazenamento em memória** (não persistente). Para produção, use um banco de dados (Postgres / Firestore) e autenticação.
+- Pagamentos (compra de créditos e saque) **não estão implementados** nesse protótipo. Na prática, integre uma API Pix (Gerencianet / Mercado Pago) e implemente logs e verificação de webhook para creditar automaticamente.
+- Anti-fraude: o servidor conta os cliques e valida o tempo; não confie apenas no cliente. Em produção, adicione rate-limiting, validação de eventos e proteção contra bots.
+
+---
+
+Se quiser, eu já adapto o protótipo para:
+- integração Pix (Gerencianet) com exemplos de webhook;
+- persistência de usuários/credits com Supabase/Firestore;
+- deploy simples no Railway/Render/Heroku.
+
+
+<!-- EOF -->
